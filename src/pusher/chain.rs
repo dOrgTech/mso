@@ -17,13 +17,14 @@ use crate::feed::{now_ms, FeedCoordinator};
 struct LastSent {
     nonce: u64,
     fees: Fees,
+    gas_limit: u64,
     hash: B256,
     tokens: Vec<Address>,
     prices: Vec<U256>,
 }
 
 fn gwei(wei: u128) -> String {
-    format!("{:.3} gwei", wei as f64 / 1e9)
+    format!("{wei} wei ({:.6} gwei)", wei as f64 / 1e9)
 }
 
 sol! {
@@ -289,8 +290,23 @@ pub async fn run(coord: FeedCoordinator, cfg: &'static Pusher) {
             gwei(fees.priority_fee)
         );
 
-        let call = oracle
-            .setAssetPrices(tokens.clone(), prices.clone())
+        let call = oracle.setAssetPrices(tokens.clone(), prices.clone());
+        let mut gas_limit = match call.estimate_gas().await {
+            Ok(g) => g,
+            Err(e) => {
+                error!("Failed to estimate gas for setAssetPrices: {e}");
+                continue;
+            }
+        };
+        if replaces {
+            // The replaced tx may have changed state the estimate now sees (e.g.
+            // a storage slot already written), so never go below its gas limit.
+            if let Some(old) = &last_sent {
+                gas_limit = gas_limit.max(old.gas_limit);
+            }
+        }
+        let call = call
+            .gas(gas_limit)
             .nonce(nonce)
             .max_fee_per_gas(fees.max_fee)
             .max_priority_fee_per_gas(fees.priority_fee);
@@ -329,6 +345,7 @@ pub async fn run(coord: FeedCoordinator, cfg: &'static Pusher) {
         last_sent = Some(LastSent {
             nonce,
             fees,
+            gas_limit,
             hash: tx_hash,
             tokens: tokens.clone(),
             prices: prices.clone(),
