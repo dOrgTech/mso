@@ -199,6 +199,20 @@ pub struct Pusher {
     pub deviation_bps: u64,
     pub heartbeat_secs: u64,
     pub low_balance_wei: String,
+    /// Fee ceiling (`max_fee_per_gas`) for a push, in gwei.
+    #[serde(default = "default_max_fee_per_gas_gwei")]
+    pub max_fee_per_gas_gwei: u64,
+    /// How long to wait for a receipt before the next push may replace the tx.
+    #[serde(default = "default_receipt_timeout_secs")]
+    pub receipt_timeout_secs: u64,
+}
+
+fn default_max_fee_per_gas_gwei() -> u64 {
+    50
+}
+
+fn default_receipt_timeout_secs() -> u64 {
+    120
 }
 
 #[derive(Debug, Deserialize)]
@@ -360,6 +374,12 @@ impl Config {
             }
             if p.deviation_bps > 10_000 {
                 return Err("pusher deviation_bps must be <= 10000".into());
+            }
+            if p.max_fee_per_gas_gwei == 0 {
+                return Err("pusher max_fee_per_gas_gwei must be > 0".into());
+            }
+            if p.receipt_timeout_secs == 0 {
+                return Err("pusher receipt_timeout_secs must be > 0".into());
             }
             if p.low_balance_wei.trim().parse::<alloy::primitives::U256>().is_err() {
                 return Err("pusher low_balance_wei must be a valid unsigned integer".into());
