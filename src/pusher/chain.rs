@@ -115,6 +115,8 @@ pub async fn run(coord: FeedCoordinator, cfg: &'static Pusher) {
     }
 
     let mut interval = tokio::time::interval(Duration::from_secs(cfg.tick_secs));
+    // After a long receipt wait, do not fire the missed ticks back to back.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_push_time: Option<u64> = None;
     let mut last_sent: Option<LastSent> = None;
     let receipt_timeout = Duration::from_secs(cfg.receipt_timeout_secs);
@@ -210,29 +212,37 @@ pub async fn run(coord: FeedCoordinator, cfg: &'static Pusher) {
             cfg.heartbeat_secs,
         );
 
-        // Our last transaction counts as stuck only while the chain's latest nonce is
-        // still its nonce and the node still knows it. Otherwise it was mined,
-        // replaced or dropped, and a normal send follows.
+        // Forget our last transaction only once it is known to be mined (latest nonce
+        // moved past it) or gone from the node. An RPC error keeps it and skips the
+        // tick, so a transient failure never stops a stuck tx from being replaced.
+        // It is re-sent on its own (nothing due) only while it is next in line.
+        let mut stuck_now = false;
         if let Some(last) = &last_sent {
-            let stuck = match provider.get_transaction_count(wallet_addr).latest().await {
+            match provider.get_transaction_count(wallet_addr).latest().await {
+                Ok(latest) if latest > last.nonce => last_sent = None,
                 Ok(latest) if latest == last.nonce => {
-                    matches!(
-                        provider.get_transaction_by_hash(last.hash).await,
-                        Ok(Some(_))
-                    )
+                    match provider.get_transaction_by_hash(last.hash).await {
+                        Ok(Some(_)) => stuck_now = true,
+                        Ok(None) => last_sent = None,
+                        Err(e) => {
+                            warn!("Failed to look up last pusher tx: {e}");
+                            continue;
+                        }
+                    }
                 }
-                _ => false,
-            };
-            if !stuck {
-                last_sent = None;
+                Ok(_) => {}
+                Err(e) => {
+                    warn!("Failed to read latest nonce: {e}");
+                    continue;
+                }
             }
         }
 
         let (tokens, prices): (Vec<Address>, Vec<U256>) = if pushes.is_empty() {
             match &last_sent {
                 // Our tx is stuck and nothing is due: re-send what it carried.
-                Some(last) => (last.tokens.clone(), last.prices.clone()),
-                None => continue,
+                Some(last) if stuck_now => (last.tokens.clone(), last.prices.clone()),
+                _ => continue,
             }
         } else {
             pushes.into_iter().unzip()
@@ -311,7 +321,14 @@ pub async fn run(coord: FeedCoordinator, cfg: &'static Pusher) {
             .max_fee_per_gas(fees.max_fee)
             .max_priority_fee_per_gas(fees.priority_fee);
 
-        let pending_tx = match call.send().await {
+        let sent = match tokio::time::timeout(receipt_timeout, call.send()).await {
+            Ok(r) => r,
+            Err(_) => {
+                error!("Timed out sending setAssetPrices at nonce {nonce}");
+                continue;
+            }
+        };
+        let pending_tx = match sent {
             Ok(p) => p,
             Err(e) => {
                 let msg = e.to_string();
