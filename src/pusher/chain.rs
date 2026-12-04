@@ -3,15 +3,28 @@ use std::time::Duration;
 use tracing::{error, info, warn};
 
 use alloy::network::EthereumWallet;
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{Address, B256, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use reqwest::Url;
 
-use super::logic::{select_pushes, OnChain};
+use super::logic::{plan_send, select_pushes, Fees, OnChain, SendPlan};
 use crate::config::Pusher;
 use crate::feed::{now_ms, FeedCoordinator};
+
+/// The last transaction this process broadcast, kept so an unmined one can be replaced.
+struct LastSent {
+    nonce: u64,
+    fees: Fees,
+    hash: B256,
+    tokens: Vec<Address>,
+    prices: Vec<U256>,
+}
+
+fn gwei(wei: u128) -> String {
+    format!("{:.3} gwei", wei as f64 / 1e9)
+}
 
 sol! {
     #[sol(rpc)]
@@ -102,6 +115,9 @@ pub async fn run(coord: FeedCoordinator, cfg: &'static Pusher) {
 
     let mut interval = tokio::time::interval(Duration::from_secs(cfg.tick_secs));
     let mut last_push_time: Option<u64> = None;
+    let mut last_sent: Option<LastSent> = None;
+    let receipt_timeout = Duration::from_secs(cfg.receipt_timeout_secs);
+    let cap_max_fee = (cfg.max_fee_per_gas_gwei as u128).saturating_mul(1_000_000_000);
 
     loop {
         interval.tick().await;
@@ -193,28 +209,133 @@ pub async fn run(coord: FeedCoordinator, cfg: &'static Pusher) {
             cfg.heartbeat_secs,
         );
 
-        if pushes.is_empty() {
-            continue;
+        // Our last transaction counts as stuck only while the chain's latest nonce is
+        // still its nonce and the node still knows it. Otherwise it was mined,
+        // replaced or dropped, and a normal send follows.
+        if let Some(last) = &last_sent {
+            let stuck = match provider.get_transaction_count(wallet_addr).latest().await {
+                Ok(latest) if latest == last.nonce => {
+                    matches!(
+                        provider.get_transaction_by_hash(last.hash).await,
+                        Ok(Some(_))
+                    )
+                }
+                _ => false,
+            };
+            if !stuck {
+                last_sent = None;
+            }
         }
 
-        let (tokens, prices): (Vec<Address>, Vec<U256>) = pushes.into_iter().unzip();
-        info!(
-            "Pushing {} asset prices: tokens={:?}, prices={:?}",
-            tokens.len(),
-            tokens,
-            prices
-        );
-
-        let call = oracle.setAssetPrices(tokens.clone(), prices.clone());
-        let push_future = async {
-            let pending_tx = call.send().await?;
-            let tx_hash = *pending_tx.tx_hash();
-            let receipt = pending_tx.get_receipt().await?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((tx_hash, receipt))
+        let (tokens, prices): (Vec<Address>, Vec<U256>) = if pushes.is_empty() {
+            match &last_sent {
+                // Our tx is stuck and nothing is due: re-send what it carried.
+                Some(last) => (last.tokens.clone(), last.prices.clone()),
+                None => continue,
+            }
+        } else {
+            pushes.into_iter().unzip()
         };
 
-        match tokio::time::timeout(Duration::from_secs(120), push_future).await {
-            Ok(Ok((tx_hash, receipt))) => {
+        let latest = match provider.get_transaction_count(wallet_addr).latest().await {
+            Ok(n) => n,
+            Err(e) => {
+                error!("Failed to read latest nonce: {e}");
+                continue;
+            }
+        };
+        let pending = match provider.get_transaction_count(wallet_addr).pending().await {
+            Ok(n) => n,
+            Err(e) => {
+                error!("Failed to read pending nonce: {e}");
+                continue;
+            }
+        };
+        let estimate = match provider.estimate_eip1559_fees().await {
+            Ok(e) => Fees {
+                max_fee: e.max_fee_per_gas,
+                priority_fee: e.max_priority_fee_per_gas,
+            },
+            Err(e) => {
+                error!("Failed to estimate fees: {e}");
+                continue;
+            }
+        };
+
+        let prev = last_sent.as_ref().map(|l| (l.nonce, l.fees));
+        let (nonce, fees, replaces) = match plan_send(prev, latest, pending, estimate, cap_max_fee)
+        {
+            SendPlan::Send {
+                nonce,
+                fees,
+                replaces,
+            } => (nonce, fees, replaces),
+            SendPlan::CapExceeded { nonce, fees } => {
+                error!(
+                    "Pusher tx at nonce {nonce} is stuck at the fee cap: needs max_fee {} > cap {}; not sending",
+                    gwei(fees.max_fee),
+                    gwei(cap_max_fee)
+                );
+                continue;
+            }
+        };
+
+        info!(
+            "Pushing {} asset prices: tokens={:?}, prices={:?}, nonce={nonce}, max_fee={}, priority_fee={}",
+            tokens.len(),
+            tokens,
+            prices,
+            gwei(fees.max_fee),
+            gwei(fees.priority_fee)
+        );
+
+        let call = oracle
+            .setAssetPrices(tokens.clone(), prices.clone())
+            .nonce(nonce)
+            .max_fee_per_gas(fees.max_fee)
+            .max_priority_fee_per_gas(fees.priority_fee);
+
+        let pending_tx = match call.send().await {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("replacement transaction underpriced") {
+                    // Record the attempted fees so the next bump starts above them.
+                    if let Some(last) = last_sent.as_mut() {
+                        last.fees = fees;
+                    }
+                    error!("Replacement at nonce {nonce} underpriced, will bump further: {e}");
+                } else if msg.contains("nonce too low") || msg.contains("already known") {
+                    warn!("Push at nonce {nonce} not sent ({e}); the earlier tx is mined or known");
+                } else {
+                    error!("Failed to send setAssetPrices transaction: {e}");
+                }
+                continue;
+            }
+        };
+        let tx_hash = *pending_tx.tx_hash();
+        if replaces {
+            if let Some(old) = &last_sent {
+                info!(
+                    "Replaced stuck push at nonce {nonce}: max_fee {} -> {}, priority_fee {} -> {}, old tx {:?} -> new tx {tx_hash:?}",
+                    gwei(old.fees.max_fee),
+                    gwei(fees.max_fee),
+                    gwei(old.fees.priority_fee),
+                    gwei(fees.priority_fee),
+                    old.hash
+                );
+            }
+        }
+        last_sent = Some(LastSent {
+            nonce,
+            fees,
+            hash: tx_hash,
+            tokens: tokens.clone(),
+            prices: prices.clone(),
+        });
+
+        match tokio::time::timeout(receipt_timeout, pending_tx.get_receipt()).await {
+            Ok(Ok(receipt)) => {
                 if receipt.status() {
                     info!(
                         "Pushed {} prices successfully: tx_hash={tx_hash:?}",
@@ -229,10 +350,13 @@ pub async fn run(coord: FeedCoordinator, cfg: &'static Pusher) {
                 }
             }
             Ok(Err(e)) => {
-                error!("Failed to send/confirm setAssetPrices transaction: {e}");
+                error!("Failed to confirm setAssetPrices transaction: {e}");
             }
             Err(_) => {
-                error!("Timed out after 120s waiting for setAssetPrices receipt!");
+                error!(
+                    "Timed out after {}s waiting for setAssetPrices receipt (nonce {nonce}); the next tick will replace it",
+                    cfg.receipt_timeout_secs
+                );
             }
         }
 
