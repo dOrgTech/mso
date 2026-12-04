@@ -71,7 +71,15 @@ pub async fn run(coord: FeedCoordinator, cfg: &'static Pusher) {
         .parse::<U256>()
         .unwrap_or(U256::ZERO);
 
+    // Re-read the pending nonce before every send instead of caching it locally.
+    // The cached manager increments even when a send fails, so one failure (or a
+    // transaction from another holder of this key) leaves every later push with a
+    // gapped nonce, which RPCs reject outright for EIP-7702 delegated accounts.
     let provider = ProviderBuilder::new()
+        .disable_recommended_fillers()
+        .with_gas_estimation()
+        .with_simple_nonce_management()
+        .fetch_chain_id()
         .wallet(wallet)
         .connect_http(url);
 
