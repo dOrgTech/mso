@@ -78,6 +78,72 @@ pub fn select_pushes(
     due
 }
 
+/// EIP-1559 fee pair in wei.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fees {
+    pub max_fee: u128,
+    pub priority_fee: u128,
+}
+
+/// Outcome of [`plan_send`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendPlan {
+    /// Send with this nonce and these fees. `replaces` is true when the send
+    /// replaces our own unmined transaction at the same nonce.
+    Send {
+        nonce: u64,
+        fees: Fees,
+        replaces: bool,
+    },
+    /// The fees needed exceed the configured cap: send nothing.
+    CapExceeded { nonce: u64, fees: Fees },
+}
+
+/// `prev * 120 / 100 + 1`, saturating. Always at least a 10% bump (geth's minimum).
+fn bump(prev: u128) -> u128 {
+    (prev.saturating_mul(120) / 100).saturating_add(1)
+}
+
+/// Picks nonce and fees for a push.
+///
+/// `last_sent` is the nonce and fees of the last transaction this process sent;
+/// `latest` and `pending` are the wallet's transaction counts at those block tags.
+/// Only our own unmined transaction (`last_sent.nonce == latest`) is replaced. In
+/// every other case the pending count is used, so a transaction sent by another
+/// holder of the key is never replaced. `cap_max_fee` bounds `max_fee`.
+pub fn plan_send(
+    last_sent: Option<(u64, Fees)>,
+    latest: u64,
+    pending: u64,
+    estimate: Fees,
+    cap_max_fee: u128,
+) -> SendPlan {
+    let (nonce, fees, replaces) = match last_sent {
+        Some((n, prev)) if n == latest => {
+            let priority_fee = estimate.priority_fee.max(bump(prev.priority_fee));
+            let max_fee = estimate.max_fee.max(bump(prev.max_fee)).max(priority_fee);
+            (
+                latest,
+                Fees {
+                    max_fee,
+                    priority_fee,
+                },
+                true,
+            )
+        }
+        _ => (pending, estimate, false),
+    };
+    if fees.max_fee > cap_max_fee {
+        SendPlan::CapExceeded { nonce, fees }
+    } else {
+        SendPlan::Send {
+            nonce,
+            fees,
+            replaces,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +310,184 @@ mod tests {
         // Deviation > 10000
         let bad_deviation = valid_toml.replace("deviation_bps = 50", "deviation_bps = 10001");
         assert!(Config::parse(&bad_deviation).is_err());
+    }
+
+    const GWEI: u128 = 1_000_000_000;
+    const CAP: u128 = 50 * GWEI;
+
+    fn fees(max_fee: u128, priority_fee: u128) -> Fees {
+        Fees {
+            max_fee,
+            priority_fee,
+        }
+    }
+
+    #[test]
+    fn plan_replaces_own_unmined_tx_with_bump() {
+        let prev = fees(10 * GWEI, 2 * GWEI);
+        let est = fees(5 * GWEI, GWEI);
+        match plan_send(Some((7, prev)), 7, 8, est, CAP) {
+            SendPlan::Send {
+                nonce,
+                fees: f,
+                replaces,
+            } => {
+                assert_eq!(nonce, 7);
+                assert!(replaces);
+                assert!(f.max_fee * 100 >= prev.max_fee * 110);
+                assert!(f.priority_fee * 100 >= prev.priority_fee * 110);
+                assert!(f.max_fee >= f.priority_fee);
+            }
+            other => panic!("unexpected plan {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_bump_never_below_estimate() {
+        let prev = fees(10 * GWEI, 2 * GWEI);
+        let est = fees(30 * GWEI, 5 * GWEI);
+        assert_eq!(
+            plan_send(Some((7, prev)), 7, 8, est, CAP),
+            SendPlan::Send {
+                nonce: 7,
+                fees: est,
+                replaces: true
+            }
+        );
+    }
+
+    #[test]
+    fn plan_tiny_fees_still_bump() {
+        // 1 wei: 1 * 120 / 100 + 1 = 2, still strictly higher.
+        let plan = plan_send(Some((3, fees(1, 1))), 3, 4, fees(0, 0), CAP);
+        assert_eq!(
+            plan,
+            SendPlan::Send {
+                nonce: 3,
+                fees: fees(2, 2),
+                replaces: true
+            }
+        );
+    }
+
+    #[test]
+    fn plan_keeps_max_fee_above_priority() {
+        let plan = plan_send(
+            Some((3, fees(GWEI, GWEI))),
+            3,
+            4,
+            fees(GWEI, 40 * GWEI),
+            CAP,
+        );
+        match plan {
+            SendPlan::Send { fees: f, .. } => assert!(f.max_fee >= f.priority_fee),
+            other => panic!("unexpected plan {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_nothing_of_ours_pending_uses_pending_nonce_and_estimate() {
+        let est = fees(8 * GWEI, GWEI);
+        // First send of the process.
+        assert_eq!(
+            plan_send(None, 5, 5, est, CAP),
+            SendPlan::Send {
+                nonce: 5,
+                fees: est,
+                replaces: false
+            }
+        );
+        // Our last tx was mined (latest advanced past its nonce).
+        assert_eq!(
+            plan_send(Some((4, fees(20 * GWEI, 2 * GWEI))), 5, 5, est, CAP),
+            SendPlan::Send {
+                nonce: 5,
+                fees: est,
+                replaces: false
+            }
+        );
+    }
+
+    #[test]
+    fn plan_never_takes_foreign_pending_nonce() {
+        // Another sender holds nonce 5 (latest = 5, pending = 6); our last tx was nonce 3.
+        let est = fees(8 * GWEI, GWEI);
+        assert_eq!(
+            plan_send(Some((3, fees(20 * GWEI, 2 * GWEI))), 5, 6, est, CAP),
+            SendPlan::Send {
+                nonce: 6,
+                fees: est,
+                replaces: false
+            }
+        );
+        assert_eq!(
+            plan_send(None, 5, 6, est, CAP),
+            SendPlan::Send {
+                nonce: 6,
+                fees: est,
+                replaces: false
+            }
+        );
+    }
+
+    #[test]
+    fn plan_refuses_when_cap_exceeded() {
+        let prev = fees(45 * GWEI, 2 * GWEI);
+        assert!(matches!(
+            plan_send(Some((7, prev)), 7, 8, fees(GWEI, GWEI), CAP),
+            SendPlan::CapExceeded { nonce: 7, .. }
+        ));
+        // A fresh send whose estimate is above the cap is refused too.
+        assert!(matches!(
+            plan_send(None, 1, 1, fees(60 * GWEI, GWEI), CAP),
+            SendPlan::CapExceeded { nonce: 1, .. }
+        ));
+        // Exactly at the cap is allowed.
+        assert!(matches!(
+            plan_send(None, 1, 1, fees(CAP, GWEI), CAP),
+            SendPlan::Send { .. }
+        ));
+    }
+
+    #[test]
+    fn pusher_fee_cap_config_validates() {
+        let base = r#"
+        [[assets]]
+        symbol = "ETH/USD"
+        source = "fixed"
+        id = "2500"
+
+        [[assets]]
+        symbol = "BTC/USD"
+        source = "fixed"
+        id = "100000"
+
+        [pusher]
+        contract = "0x0000000000000000000000000000000000000001"
+        eth_symbol = "ETH/USD"
+        tick_secs = 10
+        deviation_bps = 50
+        heartbeat_secs = 300
+        low_balance_wei = "50000000000000000"
+        assets = [
+          { symbol = "BTC/USD", token = "0x29f2D40B0605204364af54EC677bD022dA425d03" }
+        ]
+        "#;
+        let cfg = Config::parse(base).unwrap();
+        let p = cfg.pusher.unwrap();
+        assert_eq!(p.max_fee_per_gas_gwei, 50);
+        assert_eq!(p.receipt_timeout_secs, 120);
+
+        let set = |extra: &str| base.replace("tick_secs = 10", &format!("tick_secs = 10\n{extra}"));
+        assert_eq!(
+            Config::parse(&set("max_fee_per_gas_gwei = 7"))
+                .unwrap()
+                .pusher
+                .unwrap()
+                .max_fee_per_gas_gwei,
+            7
+        );
+        assert!(Config::parse(&set("max_fee_per_gas_gwei = 0")).is_err());
+        assert!(Config::parse(&set("receipt_timeout_secs = 0")).is_err());
     }
 }
